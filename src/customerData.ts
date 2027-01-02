@@ -49,13 +49,18 @@ export class CustomerData {
     const stripe = this.db
       .prepare('SELECT stripe_customer_id FROM stripe_customer_accounts WHERE account_id=?')
       .get(customerId) as { stripe_customer_id: string } | undefined;
+    const billingReviews = this.billing.billingReviews(customerId);
     return {
       format_version: EXPORT_FORMAT_VERSION,
       exported_at: new Date().toISOString(),
       account,
       repositories,
       zenodo_archives: archives,
-      billing: stripe ? { stripe_customer_id: stripe.stripe_customer_id } : null,
+      billing: stripe
+        ? { stripe_customer_id: stripe.stripe_customer_id, reviews: billingReviews }
+        : billingReviews.length > 0
+          ? { stripe_customer_id: null, reviews: billingReviews }
+          : null,
       not_included: [
         'Password hash, session tokens and email tokens (credentials are never exported).',
         'Repository source code and Git checkpoints: these live in your own Git repositories. Contact support for a Git bundle of anything held on our servers.',

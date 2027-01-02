@@ -21,7 +21,14 @@ type Repo = { id: string; name: string; created_at: string; git_path?: string | 
 type TaskStatus = 'todo' | 'in_progress' | 'done';
 type Task = { id: string; title: string; status: TaskStatus; created_at?: string };
 type Offer = { plan: PlanId; interval: 'month' | 'year'; name: string; cents: number };
-type BillingState = { plan: PlanId; mode: 'live' | 'test' | null; has_portal: boolean; offers: Offer[] };
+type BillingState = {
+  plan: PlanId;
+  mode: 'live' | 'test' | null;
+  has_portal: boolean;
+  open_checkout?: boolean;
+  pending_review?: boolean;
+  offers: Offer[];
+};
 
 const panel = 'rounded-2xl border border-slate-800 bg-slate-900/90 p-5 sm:p-6';
 const field =
@@ -126,6 +133,28 @@ function Billing({
     }
   }
 
+  async function cancelCheckout() {
+    setBusy(true);
+    setError('');
+    try {
+      const response = await fetch('/api/customer/billing/checkout/cancel', { method: 'POST' });
+      if (response.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        setError(result.error || 'Could not cancel pending checkout');
+        return;
+      }
+      await refresh();
+    } catch {
+      setError('Could not cancel pending checkout');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const currentPlan: PlanId = billing?.plan ?? 'free';
 
   return (
@@ -155,6 +184,11 @@ function Billing({
           {billing && <p className="mt-0.5 text-xs text-slate-400">{planLimitsText(currentPlan)}</p>}
         </div>
         <div className="flex flex-wrap gap-2">
+          {billing?.open_checkout && (
+            <button type="button" className={button} disabled={busy} onClick={() => void cancelCheckout()}>
+              Cancel open checkout
+            </button>
+          )}
           {billing?.has_portal && (
             <button type="button" className={button} disabled={busy} onClick={() => void openPortal()}>
               Manage subscription
@@ -167,6 +201,16 @@ function Billing({
         </div>
       </div>
 
+      {billing?.pending_review && (
+        <p role="status" className="mt-4 rounded-lg border border-amber-800/80 bg-amber-950/40 p-3 text-sm text-amber-200">
+          A billing review is pending for your account (for example, a recent refund or dispute event). Contact support if you have questions.
+        </p>
+      )}
+      {billing?.open_checkout && (
+        <p role="status" className="mt-4 rounded-lg border border-slate-700 bg-slate-950/70 p-3 text-sm text-slate-300">
+          You have an unfinished Stripe checkout session. Select the same plan to resume it, or cancel it to choose a different plan.
+        </p>
+      )}
       {checkoutReturn === 'success' && (
         <p role="status" className="mt-4 rounded-lg border border-blue-900 bg-blue-950/60 p-3 text-sm text-blue-200">
           You returned from Stripe. If your subscription update is still processing, select Refresh plan in a moment.

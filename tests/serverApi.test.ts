@@ -55,10 +55,14 @@ test('HTTP server end-to-end: sovereignty, auth, CSRF, CRUD, quotas, password ro
   const base = `http://127.0.0.1:${port}`;
 
   try {
-    // 1. Health check and robots.txt
+    // 1. Health check, readiness probe, and robots.txt
     const health = await fetch(`${base}/healthz`);
     assert.equal(health.status, 200);
     assert.equal((await health.json()).status, 'ok');
+
+    const ready = await fetch(`${base}/readyz`);
+    assert.equal(ready.status, 200);
+    assert.equal((await ready.json()).status, 'ready');
 
     const robots = await fetch(`${base}/robots.txt`);
     assert.equal(robots.status, 200);
