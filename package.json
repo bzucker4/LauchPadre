@@ -9,6 +9,10 @@
     "start": "node --import tsx server.ts",
     "preview": "vite preview",
     "test": "node --import tsx --test tests/*.test.ts",
+    "test:backup": "python3 -m unittest tests/backup_test.py",
+    "doctor": "node scripts/readiness.mjs",
+    "backup": "python3 scripts/backup.py backup",
+    "restore": "python3 scripts/backup.py restore",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
     "typecheck": "tsc --noEmit"

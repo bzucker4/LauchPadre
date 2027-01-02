@@ -684,7 +684,7 @@ export async function createApp(options: CreateAppOptions = {}) {
     throw new Error('Production requires LAUNCHPADRE_ACCESS_TOKEN and WEBHOOK_SECRET (32+ characters each)');
   }
 
-  // Health probe & robots.txt (always reachable by load balancers and crawlers)
+  // Health & readiness probes (always reachable by load balancers and uptime monitors)
   app.get('/healthz', (_req: Request, res: Response) => {
     try {
       workspaceDatabase.prepare('SELECT 1').get();
@@ -692,6 +692,20 @@ export async function createApp(options: CreateAppOptions = {}) {
       res.json({ status: 'ok', version: '1.0.0' });
     } catch {
       res.status(503).json({ status: 'error' });
+    }
+  });
+  app.get('/readyz', (_req: Request, res: Response) => {
+    try {
+      workspaceDatabase.prepare('SELECT 1').get();
+      const clientBuilt = !production || fs.existsSync(path.join(__dirname, 'dist', 'index.html'));
+      res.setHeader('Cache-Control', 'no-store');
+      if (!clientBuilt) {
+        res.status(503).json({ status: 'not_ready', reason: 'client_not_built' });
+        return;
+      }
+      res.json({ status: 'ready', version: '1.0.0' });
+    } catch {
+      res.status(503).json({ status: 'not_ready', reason: 'database_unavailable' });
     }
   });
 
@@ -1114,6 +1128,8 @@ export async function createApp(options: CreateAppOptions = {}) {
       plan: res.locals.customer.plan,
       mode: customerBilling.mode(),
       has_portal: customerBilling.hasBillingAccount(res.locals.customer.id),
+      open_checkout: customerBilling.hasOpenCheckout(res.locals.customer.id),
+      pending_review: customerBilling.hasPendingReview(res.locals.customer.id),
       offers: customerBilling.offers(),
     });
   });
@@ -1125,10 +1141,27 @@ export async function createApp(options: CreateAppOptions = {}) {
     }
     try {
       res.json(await customerBilling.checkout(res.locals.customer, plan, interval));
-    } catch {
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '';
+      if (msg.includes('Cancel your open checkout') || msg.includes('existing subscription')) {
+        res.status(409).json({ error: msg });
+        return;
+      }
       res
         .status(502)
         .json({ error: 'Checkout could not start. Check Stripe configuration or manage an existing subscription.' });
+    }
+  });
+  app.post('/api/customer/billing/checkout/cancel', requireCustomer, async (_req, res) => {
+    try {
+      res.json(await customerBilling.cancelCheckout(res.locals.customer));
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : '';
+      if (msg.includes('No cancellable checkout') || msg.includes('already completed')) {
+        res.status(409).json({ error: msg });
+        return;
+      }
+      res.status(502).json({ error: 'Could not cancel the pending checkout session.' });
     }
   });
   app.post('/api/customer/billing/portal', requireCustomer, async (_req, res) => {

@@ -170,3 +170,179 @@ test('live Stripe mode enforces https origin, live events/prices, and opens bill
     }
   }
 });
+
+test('durable checkout attempts, cancellation, risk reviews, and out-of-order webhook protection', async () => {
+  const prev = {
+    STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
+    STRIPE_WEBHOOK_SECRET: process.env.STRIPE_WEBHOOK_SECRET,
+    STRIPE_RETURN_ORIGIN: process.env.STRIPE_RETURN_ORIGIN,
+    STRIPE_PRICE_INDIE: process.env.STRIPE_PRICE_INDIE,
+    STRIPE_PRICE_ACADEMIC: process.env.STRIPE_PRICE_ACADEMIC,
+    STRIPE_API_VERSION: process.env.STRIPE_API_VERSION,
+    STRIPE_PORTAL_CONFIGURATION: process.env.STRIPE_PORTAL_CONFIGURATION,
+  };
+  Object.assign(process.env, {
+    STRIPE_SECRET_KEY: 'sk_test_hardening',
+    STRIPE_WEBHOOK_SECRET: 'whsec_hardening',
+    STRIPE_RETURN_ORIGIN: 'http://127.0.0.1:3000',
+    STRIPE_PRICE_INDIE: 'price_indie_m',
+    STRIPE_PRICE_ACADEMIC: 'price_acad_m',
+    STRIPE_API_VERSION: '2026-01-01.test',
+    STRIPE_PORTAL_CONFIGURATION: 'bpc_test_1',
+  });
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec('PRAGMA foreign_keys = ON;');
+    const auth = new CustomerAuth(db);
+    const user = auth.register('hardened@example.com', 'example-password');
+    let createdSessions = 0;
+    let expiredCalls = 0;
+    const idempotencyKeys: string[] = [];
+    let sessionStatus = 'open';
+    let blockNextSub = false;
+    let releaseFirstSub!: () => void;
+    let firstSubStarted!: () => void;
+    const firstSubBlocked = new Promise<void>(resolve => {
+      releaseFirstSub = resolve;
+    });
+    const slowSubHit = new Promise<void>(resolve => {
+      firstSubStarted = resolve;
+    });
+
+    const request: typeof fetch = async (input, options) => {
+      const url = new URL(String(input));
+      const headers = (options?.headers || {}) as Record<string, string>;
+      assert.equal(headers['Stripe-Version'], '2026-01-01.test');
+
+      if (url.pathname === '/v1/prices/price_indie_m') {
+        return Response.json({
+          active: true, livemode: false, currency: 'usd', unit_amount: 500, billing_scheme: 'per_unit',
+          recurring: { interval: 'month', interval_count: 1, usage_type: 'licensed' },
+        });
+      }
+      if (url.pathname === '/v1/prices/price_acad_m') {
+        return Response.json({
+          active: true, livemode: false, currency: 'usd', unit_amount: 900, billing_scheme: 'per_unit',
+          recurring: { interval: 'month', interval_count: 1, usage_type: 'licensed' },
+        });
+      }
+      if (url.pathname === '/v1/customers') return Response.json({ id: 'cus_hardened' });
+      if (url.pathname === '/v1/checkout/sessions' && options?.body) {
+        createdSessions++;
+        idempotencyKeys.push(headers['Idempotency-Key']);
+        return Response.json({
+          id: 'cs_open_1', livemode: false, customer: 'cus_hardened', status: 'open',
+          url: 'https://checkout.stripe.com/c/pay/cs_open_1',
+        });
+      }
+      if (url.pathname === '/v1/checkout/sessions/cs_open_1') {
+        return Response.json({
+          id: 'cs_open_1', livemode: false, customer: 'cus_hardened', status: sessionStatus,
+          url: 'https://checkout.stripe.com/c/pay/cs_open_1',
+        });
+      }
+      if (url.pathname === '/v1/checkout/sessions/cs_open_1/expire') {
+        expiredCalls++;
+        sessionStatus = 'expired';
+        return Response.json({ id: 'cs_open_1', status: 'expired' });
+      }
+      if (url.pathname === '/v1/charges/ch_dispute_1') {
+        return Response.json({ id: 'ch_dispute_1', customer: 'cus_hardened' });
+      }
+      if (url.pathname === '/v1/billing_portal/sessions') {
+        const body = options!.body as URLSearchParams;
+        assert.equal(body.get('configuration'), 'bpc_test_1');
+        return Response.json({ livemode: false, url: 'https://billing.stripe.com/p/session/hardened' });
+      }
+      if (url.pathname === '/v1/subscriptions') {
+        if (blockNextSub) {
+          blockNextSub = false;
+          firstSubStarted();
+          // Slow first webhook returns active indie_solo AFTER newer webhook already downgraded to free
+          await firstSubBlocked;
+          return Response.json({
+            data: [{ livemode: false, customer: 'cus_hardened', status: 'active', items: { data: [{ price: { id: 'price_indie_m' } }] } }],
+            has_more: false,
+          });
+        }
+        return Response.json({ data: [], has_more: false });
+      }
+      throw new Error(`Unexpected Stripe route: ${url.pathname}`);
+    };
+
+    const billing = new CustomerBilling(db, request);
+    // Start checkout: creates durable attempt and stores cs_open_1
+    const first = await billing.checkout(user, 'indie_solo', 'month');
+    assert.equal(first.url, 'https://checkout.stripe.com/c/pay/cs_open_1');
+    assert.equal(billing.hasOpenCheckout(user.id), true);
+
+    // Repeating same plan reuses open session without creating a new Stripe session
+    const second = await billing.checkout(user, 'indie_solo', 'month');
+    assert.equal(second.url, first.url);
+    assert.equal(createdSessions, 1);
+
+    // Switching to another plan while open checkout exists is rejected
+    await assert.rejects(billing.checkout(user, 'academic_tier', 'month'), /Cancel your open checkout/);
+
+    // Cancel open checkout expires it and clears attempt
+    await billing.cancelCheckout(user);
+    assert.equal(expiredCalls, 1);
+    assert.equal(billing.hasOpenCheckout(user.id), false);
+
+    // Stale >23h interrupted attempt without session_id blocks automatic retry
+    db.prepare('INSERT INTO stripe_checkout_attempts VALUES (?,?,?,?,?)').run(
+      user.id, 'stale-attempt', 'price_indie_m', null, Date.now() - 24 * 60 * 60_000
+    );
+    await assert.rejects(billing.checkout(user, 'indie_solo', 'month'), /operator reconciliation/);
+    db.prepare('DELETE FROM stripe_checkout_attempts WHERE account_id=?').run(user.id);
+
+    // Portal passes configured STRIPE_PORTAL_CONFIGURATION
+    const portal = await billing.portal(user);
+    assert.equal(portal.url, 'https://billing.stripe.com/p/session/hardened');
+
+    const signEvent = (payload: Record<string, unknown>) => {
+      const raw = Buffer.from(JSON.stringify({ livemode: false, ...payload }));
+      const t = Math.floor(Date.now() / 1000);
+      const sig = createHmac('sha256', 'whsec_hardening').update(t + '.').update(raw).digest('hex');
+      return { raw, sig: `t=${t},v1=${sig}` };
+    };
+
+    // Out-of-order reconciliation: slow first webhook (indie_solo) must NOT overwrite newer webhook (free)
+    const slowEvt = signEvent({ id: 'evt_slow', type: 'invoice.paid', data: { object: { customer: 'cus_hardened' } } });
+    const fastEvt = signEvent({ id: 'evt_fast', type: 'customer.subscription.paused', data: { object: { customer: 'cus_hardened' } } });
+    blockNextSub = true;
+    const slowPromise = billing.webhook(slowEvt.raw, slowEvt.sig);
+    await slowSubHit;
+    assert.equal(await billing.webhook(fastEvt.raw, fastEvt.sig), 200);
+    releaseFirstSub();
+    assert.equal(await slowPromise, 200);
+    assert.equal(db.prepare('SELECT plan FROM customer_accounts WHERE id=?').get(user.id)?.plan, 'free');
+
+    // Risk event resolves customer via charge lookup and records durable billing review
+    const disputeEvt = signEvent({
+      id: 'evt_dispute_1',
+      type: 'charge.dispute.created',
+      data: { object: { id: 'dp_1', charge: 'ch_dispute_1' } },
+    });
+    assert.equal(await billing.webhook(disputeEvt.raw, disputeEvt.sig), 200);
+    assert.equal(billing.hasPendingReview(user.id), true);
+    const reviews = billing.billingReviews(user.id);
+    assert.equal(reviews.length, 1);
+    assert.equal(reviews[0].event_id, 'evt_dispute_1');
+    assert.equal(reviews[0].event_type, 'charge.dispute.created');
+    assert.equal(reviews[0].resolved_at, null);
+
+    // Resolving review clears pending flag
+    db.prepare('UPDATE stripe_billing_reviews SET resolved_at=? WHERE event_id=?').run(
+      new Date().toISOString(),
+      'evt_dispute_1'
+    );
+    assert.equal(billing.hasPendingReview(user.id), false);
+  } finally {
+    db.close();
+    for (const [k, v] of Object.entries(prev)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
